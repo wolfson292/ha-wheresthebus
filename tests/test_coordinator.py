@@ -89,6 +89,69 @@ def test_pair_riders_survives_a_missing_roster_entry() -> None:
     assert students[12345678].bus_number == "1234"
 
 
+def test_pair_riders_keeps_the_roster_when_a_child_has_two_buses() -> None:
+    """A second bus for one child is the same rider, not a new blank one.
+
+    On a day a different bus covers the run, the API lists both buses under the
+    same childId. The second entry has no rider left to claim, and used to
+    replace the complete record with an empty one.
+    """
+    buses = [
+        {"childId": 1, "busNo": "1234", "routeNo": "1234", "busTime": "5:48"},
+        {"childId": 1, "busNo": "1235", "routeNo": None, "busTime": "05:48"},
+    ]
+
+    students = _pair_riders(buses, ALL_RIDERS)
+
+    assert list(students) == [1]
+    assert students[1].name == "Robin Alex Rivera"
+    assert students[1].school_name == "Riverside Middle School"
+    assert students[1].pm_stop_time == "5:48 P.M."
+    assert students[1].bus_number == "1235"
+
+
+@pytest.mark.parametrize("replacement_first", [True, False])
+def test_a_second_bus_does_not_take_a_siblings_record(
+    replacement_first: bool,
+) -> None:
+    """One child moved onto a sibling's usual bus leaves both records intact."""
+    usual = {"childId": 1, "busNo": "12", "routeNo": "12", "busTime": "3:10"}
+    moved = {"childId": 1, "busNo": "14", "routeNo": None, "busTime": "03:10"}
+    sibling = {"childId": 2, "busNo": "14", "routeNo": "14", "busTime": "3:10"}
+    buses = [moved, usual, sibling] if replacement_first else [usual, moved, sibling]
+    riders = [
+        {"riderName": "First Child", "pmBusNo": "12", "pmStopTime": "3:10 P.M."},
+        {"riderName": "Second Child", "pmBusNo": "14", "pmStopTime": "3:10 P.M."},
+    ]
+
+    students = _pair_riders(buses, riders)
+
+    assert students[1].name == "First Child"
+    assert students[2].name == "Second Child"
+
+
+def test_classify_scans_alternates_when_the_school_is_unknown() -> None:
+    """A location says nothing about direction without a school to compare."""
+    scans = [
+        ScanEvent(
+            timestamp=dt_util.utc_from_timestamp(1787775599),
+            location="Riverside Middle School",
+            method="Barcode",
+            bus="1235",
+        ),
+        ScanEvent(
+            timestamp=dt_util.utc_from_timestamp(1787776559),
+            location="Maple Rd, Springfield",
+            method="Barcode",
+            bus="1235",
+        ),
+    ]
+
+    classified = classify_scans(scans, None)
+
+    assert [scan.kind for scan in classified] == [SCAN_PICKUP, SCAN_DROPOFF]
+
+
 def test_classify_scans_uses_location_and_time_of_day() -> None:
     """Stop scans and school scans map to pickup/drop-off by time of day."""
     scans = [

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from freezegun import freeze_time
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, State
@@ -30,7 +31,7 @@ from custom_components.wheresthebus.const import (
 )
 from custom_components.wheresthebus.coordinator import ArrivalPrediction, RunArrival
 
-from .fixtures import RIDER_INFO, STUDENT_SCANS, USER_INFO
+from .fixtures import ALL_RIDERS, RIDER_INFO, STUDENT_SCANS, USER_INFO
 
 
 def freeze_time_local(*parts: int):
@@ -1668,3 +1669,123 @@ async def test_a_frozen_feed_does_not_push_the_arrival_later_every_poll(
     # And a bus whose tracker has stopped reporting altogether has no position
     # worth matching, at any age.
     assert arrival_at(start + timedelta(minutes=7), "inactive") is None
+
+
+# The afternoon of 2026-08-26: boarding at school, then off at the stop.
+_AFTERNOON_SCANS = {
+    "studentDetails": [
+        {
+            "studentName": "Robin Rivera",
+            "studentScans": [
+                {
+                    "scanTime": 1787775599,
+                    "scanLocation": "Riverside Middle School",
+                    "scanMethod": "Barcode",
+                    "bus": "1235",
+                },
+                {
+                    "scanTime": 1787776559,
+                    "scanLocation": "Maple Rd, Springfield",
+                    "scanMethod": "Barcode",
+                    "bus": "1235",
+                },
+            ],
+        }
+    ]
+}
+
+
+@pytest.mark.parametrize("scanned_bus_first", [True, False])
+async def test_a_different_bus_keeps_the_rider_and_follows_the_scan(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    scanned_bus_first: bool,
+) -> None:
+    """Two buses for one child: keep the school, track the one boarded."""
+    freezer.move_to(dt_util.utc_from_timestamp(1787776600))
+    usual = USER_INFO["childBuses"][0]
+    other = {**usual, "busNo": "1235", "routeNo": None, "busTime": "05:48"}
+    mock_api.async_get_user_info.return_value = {
+        **USER_INFO,
+        "childBuses": [other, usual] if scanned_bus_first else [usual, other],
+    }
+    mock_api.async_get_student_scans.return_value = _AFTERNOON_SCANS
+
+    await setup_entry(hass, mock_config_entry)
+
+    student = mock_config_entry.runtime_data.students.data[12345678]
+    assert student.school_name == "Riverside Middle School"
+    assert [scan.kind for scan in student.scans] == ["pickup", "dropoff"]
+    assert student.bus_number == "1235"
+    assert mock_api.async_get_rider_info.call_args.args[:2] == ("1235", 12345678)
+
+
+async def test_a_morning_scan_does_not_choose_the_afternoon_bus(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The two runs can use different buses, so a scan only speaks for its own."""
+    freezer.move_to(dt_util.utc_from_timestamp(1787775000))
+    usual = USER_INFO["childBuses"][0]
+    mock_api.async_get_user_info.return_value = {
+        **USER_INFO,
+        "childBuses": [usual, {**usual, "busNo": "1235", "routeNo": None}],
+    }
+    morning = {
+        "scanTime": 1787746325,
+        "scanLocation": "Maple Rd, Springfield",
+        "scanMethod": "Keypad",
+        "bus": "1234",
+    }
+    mock_api.async_get_student_scans.return_value = {
+        "studentDetails": [{"studentName": "Robin Rivera", "studentScans": [morning]}]
+    }
+
+    await setup_entry(hass, mock_config_entry)
+
+    student = mock_config_entry.runtime_data.students.data[12345678]
+    assert student.bus_number == "1235"
+
+
+async def test_the_school_is_remembered_when_the_roster_goes_missing(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api: AsyncMock,
+    hass_storage: dict[str, Any],
+) -> None:
+    """A school once reported still classifies scans, even after a restart."""
+    await setup_entry(hass, mock_config_entry)
+    stored = hass_storage[f"wheresthebus_scans.{mock_config_entry.entry_id}"]
+    assert stored["data"]["schools"] == {"12345678": "Riverside Middle School"}
+
+    mock_api.async_get_all_riders.return_value = []
+    await hass.config_entries.async_reload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    student = mock_config_entry.runtime_data.students.data[12345678]
+    assert student.school_name == "Riverside Middle School"
+    assert [scan.kind for scan in student.scans] == ["pickup", "dropoff", "pickup"]
+
+
+async def test_a_new_school_replaces_the_remembered_one(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api: AsyncMock,
+    hass_storage: dict[str, Any],
+) -> None:
+    """The remembered name is a fallback, never an override."""
+    await setup_entry(hass, mock_config_entry)
+    mock_api.async_get_all_riders.return_value = [
+        {**ALL_RIDERS[0], "schoolName": "Hillside High School"}
+    ]
+
+    students = mock_config_entry.runtime_data.students
+    await students.async_refresh()
+
+    assert students.data[12345678].school_name == "Hillside High School"
+    stored = hass_storage[f"wheresthebus_scans.{mock_config_entry.entry_id}"]
+    assert stored["data"]["schools"] == {"12345678": "Hillside High School"}

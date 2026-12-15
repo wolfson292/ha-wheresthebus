@@ -84,6 +84,9 @@ _MILES_TO_KM = 1.609344
 _NOON = 12
 _MAX_MINUTE = 59
 
+# Where the scan store keeps school names, beside the per-rider scan lists.
+_SCHOOLS_KEY = "schools"
+
 # "7:56 A.M." / "5:48 PM" — the punctuation varies between districts.
 _STOP_TIME_PATTERN = re.compile(
     r"(?P<hour>\d{1,2})\s*:\s*(?P<minute>\d{2})\s*(?P<meridiem>[ap])", re.IGNORECASE
@@ -330,9 +333,9 @@ def classify_scans(scans: list[ScanEvent], school_name: str | None) -> list[Scan
     direction has to be inferred.  A scan whose location matches the school is
     a drop-off in the morning and a pickup in the afternoon; a scan anywhere
     else (i.e. at the neighbourhood stop) is the reverse.  When the school name
-    is unknown or does not match, the scan's position within its own day is
-    used instead, since a normal day alternates pickup, drop-off, pickup,
-    drop-off.
+    or the location is unknown there is nothing to compare, so the scan's
+    position within its own day is used instead, since a normal day alternates
+    pickup, drop-off, pickup, drop-off.
     """
     school = _normalise(school_name)
     day_counts: dict[Any, int] = {}
@@ -347,7 +350,7 @@ def classify_scans(scans: list[ScanEvent], school_name: str | None) -> list[Scan
 
         if at_school:
             scan.kind = SCAN_DROPOFF if local.hour < _NOON else SCAN_PICKUP
-        elif location:
+        elif school and location:
             scan.kind = SCAN_PICKUP if local.hour < _NOON else SCAN_DROPOFF
         else:
             scan.kind = SCAN_PICKUP if index % 2 == 0 else SCAN_DROPOFF
@@ -661,14 +664,18 @@ class WheresTheBusStudentCoordinator(DataUpdateCoordinator[dict[int, Student]]):
             update_interval=timedelta(seconds=interval),
         )
         self.api = api
-        self._store: Store[dict[str, list[dict[str, Any]]]] = Store(
+        self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY}.{config_entry.entry_id}"
         )
         self._history: dict[int, list[ScanEvent]] = {}
+        # The last school name reported for each rider, for when it is missing.
+        self._schools: dict[int, str] = {}
 
     async def async_load_history(self) -> None:
         """Restore accumulated scans saved by a previous run."""
-        stored = await self._store.async_load() or {}
+        stored = dict(await self._store.async_load() or {})
+        for raw_child_id, school_name in (stored.pop(_SCHOOLS_KEY, None) or {}).items():
+            self._schools[int(raw_child_id)] = school_name
         for raw_child_id, scans in stored.items():
             try:
                 child_id = int(raw_child_id)
@@ -691,9 +698,19 @@ class WheresTheBusStudentCoordinator(DataUpdateCoordinator[dict[int, Student]]):
         _LOGGER.debug("Restored scans for %d rider(s)", len(self._history))
 
     async def _async_save_history(self) -> None:
-        """Persist accumulated scans."""
+        """Persist accumulated scans and the school each rider attends.
+
+        The schools sit beside the riders under a key that is not a child id,
+        which versions that predate it skip over, so the store stays readable
+        in both directions.
+        """
         await self._store.async_save(
             {
+                _SCHOOLS_KEY: {
+                    str(child_id): name for child_id, name in self._schools.items()
+                },
+            }
+            | {
                 str(child_id): [
                     {
                         "t": scan.timestamp.isoformat(),
@@ -738,14 +755,21 @@ class WheresTheBusStudentCoordinator(DataUpdateCoordinator[dict[int, Student]]):
 
         # ``childBuses`` is the only place the numeric child id appears, and
         # that id is what ``getRiderInfoEx`` needs, so it drives the roster.
-        students = _pair_riders(user_info.get("childBuses") or [], riders)
+        child_buses = user_info.get("childBuses") or []
+        students = _pair_riders(child_buses, riders)
         _attach_scans(students, scan_payload)
+        _follow_scanned_bus(students, child_buses, dt_util.now())
 
         before = {child_id: len(scans) for child_id, scans in self._history.items()}
+        schools_before = dict(self._schools)
         for child_id, student in students.items():
+            if student.school_name:
+                self._schools[child_id] = student.school_name
+            else:
+                student.school_name = self._schools.get(child_id)
             merged = self._merge_scans(child_id, student.scans)
             student.scans = classify_scans(merged, student.school_name)
-        if before != {
+        if schools_before != self._schools or before != {
             child_id: len(scans) for child_id, scans in self._history.items()
         }:
             await self._async_save_history()
@@ -893,8 +917,17 @@ def _pair_riders(
     plus scheduled stop time first, then by bus number alone, and only then by
     list position.  Each rider can be claimed once, which keeps two children on
     the same bus from collapsing onto one record.
+
+    A child can be listed more than once, when a different bus is covering the
+    run.  Riders are therefore claimed per child rather than per entry, so the
+    extra bus joins the same record instead of replacing it with an empty one.
+    The last bus listed is used until a scan says which was boarded.
     """
     entries = [bus for bus in child_buses if bus.get("childId") is not None]
+    # A covering bus has been seen listed without a route.  Entries that have
+    # one go first, so a bus borrowed from a sibling's run cannot claim the
+    # sibling's record.
+    by_route = sorted(entries, key=lambda bus: not bus.get("routeNo"))
     unclaimed = list(range(len(riders)))
     claimed: dict[int, int] = {}
 
@@ -913,8 +946,8 @@ def _pair_riders(
         }
 
     for strict in (True, False):
-        for position, bus in enumerate(entries):
-            if position in claimed:
+        for bus in by_route:
+            if bus["childId"] in claimed:
                 continue
             bus_no = str(bus.get("busNo") or "")
             bus_time = _normalise(bus.get("busTime"))
@@ -932,18 +965,18 @@ def _pair_riders(
                 )
             ]
             if len(matches) == 1:
-                claimed[position] = matches[0]
+                claimed[bus["childId"]] = matches[0]
                 unclaimed.remove(matches[0])
 
-    for position in range(len(entries)):
-        if position not in claimed and unclaimed:
-            claimed[position] = unclaimed.pop(0)
+    for bus in entries:
+        if bus["childId"] not in claimed and unclaimed:
+            claimed[bus["childId"]] = unclaimed.pop(0)
 
     students: dict[int, Student] = {}
-    for position, bus in enumerate(entries):
-        index = claimed.get(position)
-        rider = riders[index] if index is not None else {}
+    for bus in entries:
         child_id = bus["childId"]
+        index = claimed.get(child_id)
+        rider = riders[index] if index is not None else {}
         students[child_id] = _build_student(child_id, bus, rider)
     return students
 
@@ -1015,6 +1048,34 @@ def _attach_scans(students: dict[int, Student], payload: dict[str, Any]) -> None
         # Left unclassified: the coordinator merges these into the rider's
         # accumulated history first, then classifies the whole window at once.
         student.scans = events
+
+
+def _follow_scanned_bus(
+    students: dict[int, Student], child_buses: list[dict[str, Any]], local_now: datetime
+) -> None:
+    """Track the bus a rider scanned onto when more than one is listed.
+
+    Only a scan from the current run counts: the morning and the afternoon can
+    be driven by different buses.
+    """
+    run = _run_of(local_now)
+    for child_id, student in students.items():
+        listed = {
+            str(bus["busNo"]): bus
+            for bus in child_buses
+            if bus.get("childId") == child_id and bus.get("busNo")
+        }
+        for scan in sorted(
+            student.scans, key=lambda item: item.timestamp, reverse=True
+        ):
+            same_day = dt_util.as_local(scan.timestamp).date() == local_now.date()
+            if not same_day or _run_of(scan.timestamp) != run:
+                continue
+            if (bus := listed.get(str(scan.bus))) is not None:
+                student.bus_number = bus["busNo"]
+                student.route_number = bus.get("routeNo")
+                student.substitute_bus = (bus.get("sub") or "").strip() or None
+                break
 
 
 def _match_by_name_parts(

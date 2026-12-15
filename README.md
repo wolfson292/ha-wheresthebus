@@ -356,6 +356,12 @@ covering the route. It is surfaced as a `substitute_bus` attribute on
 the estimate learns from** — a different bus and driver run the route
 differently, and averaging that in drags every following day.
 
+A district can instead list a second bus for the same rider, with `sub` left
+empty. Both belong to one rider: `bus_number` and the tracker follow whichever
+of them was scanned on the current run, or the last one listed until there is a
+scan. `substitute_bus` stays empty on those days, so their arrivals are learned
+from like any other.
+
 ### The ride to school
 
 `school_arrival` predicts when the morning ride reaches school, learned from
@@ -381,8 +387,9 @@ This integration infers the direction:
 - A scan at the school is a **drop-off** in the morning and a **pickup** in the
   afternoon.
 - A scan anywhere else (the neighbourhood stop) is the reverse.
-- If the location can't be matched, scans alternate pickup → drop-off within
-  each day.
+- If the school or the scan location is unknown, scans alternate pickup →
+  drop-off within each day. The last school name reported for a rider is
+  remembered, so this only applies when none has ever been seen.
 
 This matches how a normal school day runs, but it is an inference. If your
 district scans differently, `sensor.<rider>_last_scan` and its `scan_location`
